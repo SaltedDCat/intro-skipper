@@ -13,7 +13,11 @@ on:
     types:
       - ready_for_review
 
-permissions: write-all
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+  packages: read
 
 jobs:
   analyze:
