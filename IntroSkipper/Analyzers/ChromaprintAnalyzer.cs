@@ -52,10 +52,33 @@ internal sealed partial class ChromaprintAnalyzer(
         AnalysisMode mode,
         CancellationToken cancellationToken)
     {
-        var (seasonIntros, fingerprintFailures) = await FindCandidatesAsync(analysisQueue, mode, cancellationToken).ConfigureAwait(false);
-        foreach (var episode in analysisQueue.Where(e => fingerprintFailures.Contains(e.EpisodeId)))
+        var candidates = await FindCandidatesAsync(analysisQueue, mode, cancellationToken).ConfigureAwait(false);
+        var seasonIntros = candidates.Candidates;
+        var fingerprintFailures = candidates.FingerprintFailures;
+        foreach (var episode in analysisQueue.Where(e => e.IsAnalysisTarget && fingerprintFailures.Contains(e.EpisodeId)))
         {
             episode.SetAnalyzed(mode, EpisodeState.AnalysisFailed);
+        }
+
+        foreach (var episode in analysisQueue.Where(e => e.IsAnalysisTarget
+            && candidates.ComparisonIncomplete.Contains(e.EpisodeId)
+            && !fingerprintFailures.Contains(e.EpisodeId)))
+        {
+            // A one-item shortcut batch may have no cached sibling yet. Keep it open so a
+            // later batch can reuse this fingerprint and complete the comparison.
+            episode.SetComparisonPending(mode, true);
+            episode.SetAnalyzed(mode, EpisodeState.NotAnalyzed);
+        }
+
+        foreach (var episode in analysisQueue.Where(e => e.IsAnalysisTarget
+            && e.NeedsAnalysis(mode)
+            && !fingerprintFailures.Contains(e.EpisodeId)
+            && !candidates.ComparisonIncomplete.Contains(e.EpisodeId)
+            && e.GetAnalyzed(mode) != EpisodeState.AnalysisFailed))
+        {
+            // A completed comparison with no shared region is a durable NoSegments result.
+            episode.SetComparisonPending(mode, false);
+            episode.SetAnalyzed(mode, EpisodeState.NoSegments);
         }
 
         if (seasonIntros.Count == 0)
@@ -65,7 +88,7 @@ internal sealed partial class ChromaprintAnalyzer(
 
         var timeAdjustmentHelper = new TimeAdjustmentHelper(_logger, _config, mode, _ffmpegService);
 
-        foreach (var currentEpisode in analysisQueue)
+        foreach (var currentEpisode in analysisQueue.Where(e => e.IsAnalysisTarget))
         {
             // A user-provided neighbour is padded into the comparison only for its fingerprint.
             if (currentEpisode.GetAnalyzed(mode) == EpisodeState.UserProvided ||
@@ -104,7 +127,8 @@ internal sealed partial class ChromaprintAnalyzer(
     /// <param name="analysisQueue">The season's queued media files, analyzed or not.</param>
     /// <param name="mode">Analysis mode.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The raw candidate per episode id, in file seconds, and the episodes whose fingerprint failed; both empty when the season has nothing to compare.</returns>
+    /// <returns>The raw candidate per episode id, in file seconds, the episodes whose fingerprint failed,
+    /// and target episodes without a usable comparison pair; all empty when the season has nothing to compare.</returns>
     internal async Task<ChromaprintCandidates> FindCandidatesAsync(
         IReadOnlyList<QueuedEpisode> analysisQueue,
         AnalysisMode mode,
@@ -114,29 +138,47 @@ internal sealed partial class ChromaprintAnalyzer(
         var seasonIntros = new Dictionary<Guid, Segment>();
         var fingerprintFailures = new HashSet<Guid>();
 
-        // Episodes that need analysis (not yet analyzed or not user-provided) plus already-analyzed
-        // episodes that still have a fingerprint cache and can be re-analyzed.
-        var episodeAnalysisQueue = analysisQueue.Where(e =>
-            e.NeedsAnalysis(mode) ||
-            (e.GetAnalyzed(mode) == EpisodeState.Analyzed && _cacheService.HasCachedFingerprint(e, mode))).ToList();
-
-        if (analysisQueue.Count <= 1 || episodeAnalysisQueue.All(e => e.GetAnalyzed(mode) == EpisodeState.Analyzed))
+        // Shortcut-only passes mark their selected targets while retaining the rest of the
+        // season as context. Reusable cached fingerprints from settled siblings may join;
+        // uncached non-target siblings must not trigger an unthrottled remote scan.
+        var targets = analysisQueue.Where(e => e.IsAnalysisTarget && e.NeedsAnalysis(mode)).ToList();
+        if (targets.Count == 0 || analysisQueue.Count <= 1)
         {
-            return new ChromaprintCandidates(seasonIntros, fingerprintFailures);
+            return new ChromaprintCandidates(seasonIntros, fingerprintFailures, []);
+        }
+
+        Dictionary<Guid, uint[]> cachedContextFingerprints = [];
+        bool TryReadContextFingerprint(QueuedEpisode episode)
+        {
+            if (episode.FileChanged || !_cacheService.TryReadCachedFingerprint(episode, mode, out var fingerprint))
+            {
+                return false;
+            }
+
+            cachedContextFingerprints[episode.EpisodeId] = fingerprint;
+            return true;
+        }
+
+        var episodeAnalysisQueue = analysisQueue.Where(e => e.IsAnalysisTarget
+            ? e.NeedsAnalysis(mode) || (e.GetAnalyzed(mode) == EpisodeState.Analyzed && _cacheService.HasCachedFingerprint(e, mode))
+            : TryReadContextFingerprint(e)).ToList();
+
+        var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
+        if (episodeAnalysisQueue.Count == 1)
+        {
+            var currentEpisode = episodeAnalysisQueue[0];
+            episodeAnalysisQueue.AddRange(analysisQueue
+                .Where(episode => (regularPass || episode.IsAnalysisTarget)
+                    && episode != currentEpisode
+                    && Math.Abs(episode.EpisodeNumber - currentEpisode.EpisodeNumber) <= 1
+                    && !episodeAnalysisQueue.Contains(episode)));
         }
 
         _analysisMode = mode;
 
         // Cache of all fingerprints for this season.
         var fingerprintCache = new Dictionary<Guid, uint[]>();
-
-        // Ensure at least two fingerprints are present.
-        if (episodeAnalysisQueue.Count == 1)
-        {
-            var currentEpisode = episodeAnalysisQueue[0];
-            episodeAnalysisQueue.AddRange(analysisQueue
-                .Where(episode => episode != currentEpisode && Math.Abs(episode.EpisodeNumber - currentEpisode.EpisodeNumber) <= 1));
-        }
+        var comparableEpisodes = new HashSet<Guid>();
 
         // Compute fingerprints for all episodes in the season
         foreach (var episode in episodeAnalysisQueue)
@@ -144,12 +186,14 @@ internal sealed partial class ChromaprintAnalyzer(
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                fingerprintCache[episode.EpisodeId] = await _ffmpegService.FingerprintAsync(episode, mode, cancellationToken).ConfigureAwait(false);
+                fingerprintCache[episode.EpisodeId] = cachedContextFingerprints.TryGetValue(episode.EpisodeId, out var cachedFingerprint)
+                    ? cachedFingerprint
+                    : await _ffmpegService.FingerprintAsync(episode, mode, cancellationToken).ConfigureAwait(false);
             }
             catch (FingerprintException ex)
             {
                 LogCaughtFingerprintError(ex);
-                WarningManager.RecordFingerprintFailure(ex.Message);
+                WarningManager.RecordFingerprintFailure($"{episode.EpisodeId:N}: {ex.Message}");
 
                 // Keep a transient fingerprint failure retriable. A completed neighbor may be
                 // included only to provide a comparison fingerprint; do not discard its valid result.
@@ -169,6 +213,18 @@ internal sealed partial class ChromaprintAnalyzer(
             for (var remaining = current + 1; remaining < episodeAnalysisQueue.Count; remaining++)
             {
                 var remainingEpisode = episodeAnalysisQueue[remaining];
+
+                if (!currentEpisode.IsAnalysisTarget && !remainingEpisode.IsAnalysisTarget)
+                {
+                    continue;
+                }
+
+                if (fingerprintCache[currentEpisode.EpisodeId].Length > 0
+                    && fingerprintCache[remainingEpisode.EpisodeId].Length > 0)
+                {
+                    comparableEpisodes.Add(currentEpisode.EpisodeId);
+                    comparableEpisodes.Add(remainingEpisode.EpisodeId);
+                }
 
                 // Compare the current episode to all remaining episodes in the queue.
                 var (currentIntro, remainingIntro) = CompareEpisodes(
@@ -203,14 +259,22 @@ internal sealed partial class ChromaprintAnalyzer(
 
                 if (_analysisMode == AnalysisMode.Recap)
                 {
-                    currentIntro = await BuildRecapFromChromaprintCandidateAsync(
-                        currentEpisode,
-                        currentIntro,
-                        cancellationToken).ConfigureAwait(false) ?? new Segment(currentEpisode.EpisodeId);
-                    remainingIntro = await BuildRecapFromChromaprintCandidateAsync(
-                        remainingEpisode,
-                        remainingIntro,
-                        cancellationToken).ConfigureAwait(false) ?? new Segment(remainingEpisode.EpisodeId);
+                    // Refining a recap scans black frames. Cached siblings are audio references only.
+                    if (currentEpisode.IsAnalysisTarget)
+                    {
+                        currentIntro = await BuildRecapFromChromaprintCandidateAsync(
+                            currentEpisode,
+                            currentIntro,
+                            cancellationToken).ConfigureAwait(false) ?? new Segment(currentEpisode.EpisodeId);
+                    }
+
+                    if (remainingEpisode.IsAnalysisTarget)
+                    {
+                        remainingIntro = await BuildRecapFromChromaprintCandidateAsync(
+                            remainingEpisode,
+                            remainingIntro,
+                            cancellationToken).ConfigureAwait(false) ?? new Segment(remainingEpisode.EpisodeId);
+                    }
 
                     if (!currentIntro.Valid || !remainingIntro.Valid ||
                         currentIntro.Duration > maxDuration ||
@@ -255,14 +319,19 @@ internal sealed partial class ChromaprintAnalyzer(
                 // One shared region settles most modes. An anchored recap keeps comparing: the
                 // first pair may have matched an opening logo at 0:00 while a later pair holds
                 // the sting after the cold open, which IsBetterCandidate prefers.
-                if (_analysisMode != AnalysisMode.Recap || !_config.AnchorRecapToColdOpen)
+                if (currentEpisode.IsAnalysisTarget && (_analysisMode != AnalysisMode.Recap || !_config.AnchorRecapToColdOpen))
                 {
                     break;
                 }
             }
         }
 
-        return new ChromaprintCandidates(seasonIntros, fingerprintFailures);
+        return new ChromaprintCandidates(
+            seasonIntros,
+            fingerprintFailures,
+            targets.Where(target => (target.IsShortcut || !regularPass) && !comparableEpisodes.Contains(target.EpisodeId))
+                .Select(target => target.EpisodeId)
+                .ToHashSet());
     }
 
     /// <summary>
@@ -605,4 +674,8 @@ internal sealed partial class ChromaprintAnalyzer(
 /// </summary>
 /// <param name="Candidates">The raw candidate per episode id, in file seconds.</param>
 /// <param name="FingerprintFailures">The episodes that still needed analysis and whose fingerprint failed.</param>
-internal sealed record ChromaprintCandidates(Dictionary<Guid, Segment> Candidates, HashSet<Guid> FingerprintFailures);
+/// <param name="ComparisonIncomplete">Target episodes for which no usable comparison pair was available.</param>
+internal sealed record ChromaprintCandidates(
+    Dictionary<Guid, Segment> Candidates,
+    HashSet<Guid> FingerprintFailures,
+    HashSet<Guid> ComparisonIncomplete);

@@ -156,10 +156,18 @@ public sealed partial class IntroSkipperDatabase
     /// <param name="modes">Analysis modes to reset.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-    public async Task ResetItemsForReanalysisAsync(
+    public Task ResetItemsForReanalysisAsync(
         IEnumerable<Guid> itemIds,
         IReadOnlyCollection<AnalysisMode> modes,
         CancellationToken cancellationToken = default)
+        => ResetItemsForReanalysisAsync(itemIds, modes, preserveAnalysisRecords: false, cancellationToken);
+
+    // A replacement shortcut needs its old identity until the new duration probe succeeds.
+    internal async Task ResetItemsForReanalysisAsync(
+        IEnumerable<Guid> itemIds,
+        IReadOnlyCollection<AnalysisMode> modes,
+        bool preserveAnalysisRecords,
+        CancellationToken cancellationToken)
     {
         var ids = itemIds.Distinct().ToArray();
         var modeArray = modes.ToArray();
@@ -187,12 +195,16 @@ public sealed partial class IntroSkipperDatabase
             // Journaled with the delete; see docs/segments.md.
             await DeleteSegmentsAndJournalAsync(db, doomedRows, cancellationToken).ConfigureAwait(false);
 
-            // Without their records the items are NotAnalyzed on this pass (or a later
-            // one) instead of being stranded as NoSegments.
-            await db.AnalyzedItems
-                .Where(a => EF.Parameter(ids).Contains(a.ItemId) && modeArray.Contains(a.Type))
-                .ExecuteDeleteAsync(cancellationToken)
-                .ConfigureAwait(false);
+            if (!preserveAnalysisRecords)
+            {
+                // Without their records the items are NotAnalyzed on this pass (or a later
+                // one) instead of being stranded as NoSegments.
+                await db.AnalyzedItems
+                    .Where(a => EF.Parameter(ids).Contains(a.ItemId) && modeArray.Contains(a.Type))
+                    .ExecuteDeleteAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }

@@ -226,6 +226,138 @@ public sealed class TestBaseItemAnalyzerTaskOrchestration
         Assert.Equal(0, settled.CreditsFingerprintEnd);
     }
 
+    [Theory]
+    [InlineData(EpisodeState.Analyzed)]
+    [InlineData(EpisodeState.UserProvided)]
+    public void DefinitiveAnalysisResult_ClearsComparisonPending(EpisodeState state)
+    {
+        var episode = new QueuedEpisode();
+        episode.SetComparisonPending(AnalysisMode.Introduction, true);
+
+        episode.SetAnalyzed(AnalysisMode.Introduction, state);
+
+        Assert.False(episode.IsComparisonPending(AnalysisMode.Introduction));
+    }
+
+    [Fact]
+    public async Task ShortcutPass_RetriesReplacementAfterFailedProbe_AndAllowsManualScans()
+    {
+        var config = new PluginConfiguration
+        {
+            ProcessShortcutVideos = true,
+            ScanIntroduction = true,
+            ScanCredits = false,
+            ScanRecap = false,
+            ScanPreview = false,
+            ScanCommercial = false,
+        };
+        using var scope = EntrypointTestHelpers.CreatePluginScope(config, []);
+        var path = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".strm");
+        await File.WriteAllTextAsync(path, "/remote/original.mkv");
+        try
+        {
+            var seasonId = Guid.NewGuid();
+            var episode = JellyfinItems.Episode(Guid.NewGuid(), Guid.NewGuid(), seasonId, path: path, isShortcut: true, shortcutPath: "/remote/original.mkv");
+            var library = EntrypointTestHelpers.FakeLibraryManager.Create([JellyfinItems.Folder("Media")], JellyfinItems.WithParents(episode));
+            EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", library);
+            var database = DatabaseTestHelpers.CreateTempSegmentDatabase();
+            await database.SetAnalyzerActionAsync(seasonId, new Dictionary<AnalysisMode, AnalyzerAction> { [AnalysisMode.Introduction] = AnalyzerAction.None });
+            var probes = new List<string>();
+            var ffmpeg = new StubFFmpegService
+            {
+                VersionCheck = () => false,
+                MediaDuration = target =>
+                {
+                    probes.Add(target);
+                    return probes.Count == 1 ? null : 345;
+                },
+            };
+            var analyzer = new BaseItemAnalyzerTask(
+                NullLoggerFactory.Instance,
+                EntrypointTestHelpers.CreateSeasonResolver(library),
+                ffmpeg,
+                DatabaseTestHelpers.CreateCacheService(scope.CacheDbPath),
+                DatabaseTestHelpers.CreateCacheDatabase(scope.CacheDbPath),
+                database);
+
+            async Task<AnalysisRecord?> RecordAsync()
+            {
+                var snapshot = await database.GetSeasonQueueSnapshotAsync(seasonId, [episode.Id]);
+                return snapshot.AnalysisRecords.TryGetValue((episode.Id, AnalysisMode.Introduction), out var record) ? record : null;
+            }
+
+            var progress = new Progress<double>();
+            await analyzer.AnalyzeItemsAsync(progress, CancellationToken.None);
+            Assert.Null(await RecordAsync());
+            await analyzer.AnalyzeItemsAsync(progress, CancellationToken.None, [episode.Id], manualScan: true);
+            Assert.Equal("/remote/original.mkv", (await RecordAsync())?.ShortcutPath);
+
+            const string replacement = "/remote/replacement.mkv";
+            EntrypointTestHelpers.SetPropertyOrField(episode, "ShortcutPath", replacement);
+            await analyzer.AnalyzeItemsAsync(progress, CancellationToken.None, shortcutsOnly: true, shortcutBatchSize: 1);
+            Assert.Equal("/remote/original.mkv", (await RecordAsync())?.ShortcutPath);
+            await analyzer.AnalyzeItemsAsync(progress, CancellationToken.None, shortcutsOnly: true, shortcutBatchSize: 1);
+            var updated = await RecordAsync();
+            Assert.Equal(replacement, updated?.ShortcutPath);
+            Assert.Equal(345, updated?.Duration);
+            Assert.Equal([replacement, replacement], probes);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ShortcutVerification_DoesNotTargetAnItemReclassifiedAsOrdinary()
+    {
+        var config = new PluginConfiguration { ProcessShortcutVideos = true };
+        using var scope = EntrypointTestHelpers.CreatePluginScope(config, []);
+        var itemId = Guid.NewGuid();
+        var mediaPath = DatabaseTestHelpers.CreateTempDbPath(itemId + ".mkv");
+        await File.WriteAllTextAsync(mediaPath, string.Empty);
+        try
+        {
+            var item = JellyfinItems.Episode(itemId, Guid.NewGuid(), Guid.NewGuid(), path: mediaPath, isShortcut: false);
+            EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", EntrypointTestHelpers.CreateLibraryManager(item));
+            var candidate = new QueuedEpisode
+            {
+                EpisodeId = itemId,
+                SeasonId = item.SeasonId,
+                SeriesId = item.SeriesId,
+                Name = item.Name,
+                Path = mediaPath,
+                IsShortcut = true,
+                ShortcutPath = "/remote/old.mkv",
+                Duration = 240,
+            };
+            var database = DatabaseTestHelpers.CreateTempSegmentDatabase();
+            var task = new BaseItemAnalyzerTask(
+                NullLoggerFactory.Instance,
+                seasonResolver: null!,
+                new StubFFmpegService(),
+                DatabaseTestHelpers.CreateTempCacheService(),
+                cacheDatabase: null!,
+                database);
+
+            var verified = await task.VerifyQueueAsync(
+                [candidate],
+                [AnalysisMode.Introduction],
+                ffmpegValid: false,
+                shortcutsOnly: true,
+                analysisItemIds: new HashSet<Guid> { itemId },
+                cancellationToken: CancellationToken.None);
+
+            var result = Assert.Single(verified);
+            Assert.False(result.IsShortcut);
+            Assert.False(result.IsAnalysisTarget);
+        }
+        finally
+        {
+            File.Delete(mediaPath);
+        }
+    }
+
     private static readonly Guid CreditsSeasonId = Guid.NewGuid();
 
     private static QueuedEpisode CreditsEpisode(int episodeNumber) => new()

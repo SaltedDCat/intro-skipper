@@ -78,6 +78,80 @@ public sealed class TestCacheOperations
     }
 
     [Fact]
+    public async Task ShortcutScans_ReadTheResolvedTargetWithFfmpeg()
+    {
+        using var scope = new CachingPluginScope();
+        var service = scope.CreateFFmpegService();
+        var video = FfmpegTestHelpers.QueueFile("unreadable.strm");
+        video.IsShortcut = true;
+        video.ShortcutPath = FfmpegTestHelpers.QueueFile("video/credits.mp4").Path;
+        video.Duration = 330;
+        video.CreditsFingerprintStart = 5;
+        video.CreditsFingerprintEnd = 35;
+
+        Assert.Equal(330, await service.ProbeDurationAsync(video.AnalysisPath));
+        var pages = await service.ScanKeyframesAsync(video, 32);
+        Assert.Equal([5.0, 15.0, 25.0], pages.Select(page => page.Visual).OfType<KeyframeVisual>().Select(visual => visual.Time));
+
+        var audio = FfmpegTestHelpers.QueueFile("audio.strm");
+        audio.IsShortcut = true;
+        audio.ShortcutPath = FfmpegTestHelpers.QueueFile("audio/big_buck_bunny_intro.mp3").Path;
+        audio.IntroFingerprintEnd = 60;
+        Assert.NotEmpty(await service.FingerprintAsync(audio, AnalysisMode.Introduction));
+    }
+
+    [Fact]
+    public void ShortcutDurationCache_IsScopedToTheCurrentFileIdentity()
+    {
+        using var scope = new CachingPluginScope();
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            IsShortcut = true,
+            ShortcutPath = "/remote/episode.mkv",
+            FileVersion = 123,
+        };
+
+        scope.CacheService.WriteShortcutDuration(episode, 321);
+
+        Assert.True(scope.CacheService.TryReadShortcutDuration(episode, out var duration));
+        Assert.Equal(321, duration);
+
+        episode.FileVersion = 124;
+        Assert.False(scope.CacheService.TryReadShortcutDuration(episode, out _));
+    }
+
+    [Fact]
+    public void ShortcutFingerprintCache_RequiresTheCurrentFileIdentity()
+    {
+        using var scope = new CachingPluginScope();
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            IsShortcut = true,
+            ShortcutPath = "/remote/episode.mkv",
+            FileVersion = 123,
+            IntroFingerprintEnd = 600,
+        };
+
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            EntrypointTestHelpers.EmptyJsonArray,
+            0,
+            600);
+
+        Assert.False(scope.CacheService.HasCachedFingerprint(episode, AnalysisMode.Introduction));
+
+        scope.CacheService.WriteShortcutDuration(episode, 321);
+        Assert.True(scope.CacheService.HasCachedFingerprint(episode, AnalysisMode.Introduction));
+
+        episode.FileVersion = 124;
+        Assert.False(scope.CacheService.HasCachedFingerprint(episode, AnalysisMode.Introduction));
+    }
+
+    [Fact]
     public async Task CachedBlackIntervals_UsesCreditsFingerprintRange()
     {
         var episode = new QueuedEpisode
@@ -95,6 +169,24 @@ public sealed class TestCacheOperations
         var result = await scope.CreateFFmpegService().DetectBlackIntervalsAsync(episode, new TimeRange(1560, 1800), 32, 85);
 
         Assert.Equal(intervals, result);
+    }
+
+    [Fact]
+    public void CachedCreditsRange_CanHydrateAContextSibling()
+    {
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid() };
+        using var scope = new CachingPluginScope();
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Credits,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli<uint[]>([111u]),
+            1560,
+            1800);
+
+        Assert.True(scope.CacheService.TryReadCachedCreditsRange(episode, out var start, out var end));
+        Assert.Equal(1560, start);
+        Assert.Equal(1800, end);
     }
 
     [Fact]
@@ -181,6 +273,55 @@ public sealed class TestCacheOperations
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
 
         Assert.Equal(fingerprint, result);
+    }
+
+    [Fact]
+    public void CachedContextFingerprint_ReusesStreamSelectedUnderMatchingPolicy()
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "/does/not/exist.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        uint[] fingerprint = [111u, 222u, 333u];
+        using var scope = new CachingPluginScope();
+        var config = Plugin.Instance!.Configuration;
+        config.PreferredAudioLanguage = "eng";
+        config.PreferAudioStreamWithMostChannels = false;
+        var variant = ConfigHasher.StreamSelectionCacheVariant(config, "stream-index=3");
+        var hash = ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, variant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600, hash);
+
+        Assert.True(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out var cached));
+        Assert.Equal(fingerprint, cached);
+    }
+
+    [Fact]
+    public void CachedContextFingerprint_RejectsUnresolvedOrDifferentSelectionPolicy()
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "/does/not/exist.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        using var scope = new CachingPluginScope();
+        var config = Plugin.Instance!.Configuration;
+        config.PreferredAudioLanguage = "eng";
+        config.PreferAudioStreamWithMostChannels = false;
+        var unresolvedVariant = ConfigHasher.StreamSelectionCacheVariant(config, "selection-unresolved");
+        var unresolvedHash = ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, unresolvedVariant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli<uint[]>([111u, 222u]), 0, 600, unresolvedHash);
+
+        Assert.False(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out _));
+
+        var selectedVariant = ConfigHasher.StreamSelectionCacheVariant(config, "stream-index=3");
+        var selectedHash = ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, selectedVariant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli<uint[]>([111u, 222u]), 0, 600, selectedHash);
+        config.PreferredAudioLanguage = "jpn";
+
+        Assert.False(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out _));
     }
 
     [Fact]

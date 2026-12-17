@@ -76,7 +76,7 @@ internal sealed partial class CreditsPass(
         var chapter = useChapter ? new ChapterAnalyzer(_loggerFactory.CreateLogger<ChapterAnalyzer>(), _ffmpegService, _database, _config) : null;
         var detectKeyframeCredits = useBlackFrame ? CreateKeyframeDetector() : null;
         var timeAdjustmentHelper = new TimeAdjustmentHelper(_logger, _config, Mode, _ffmpegService);
-        var pendingItems = items.Where(e => e.NeedsAnalysis(Mode)).ToList();
+        var pendingItems = items.Where(e => e.IsAnalysisTarget && e.NeedsAnalysis(Mode)).ToList();
         // Episodes the chapter pre-pass decided, whatever the outcome. Offset-consumed and
         // failed ones still need analysis by state, so the main loop skips them by id rather
         // than falling back to combined detection.
@@ -111,12 +111,16 @@ internal sealed partial class CreditsPass(
         // season with nothing to compare against.
         Dictionary<Guid, Segment> chromaprintCandidates = [];
         HashSet<Guid> fingerprintFailures = [];
+        HashSet<Guid> comparisonIncomplete = [];
         if (useChromaprint && pendingItems.Any(e => !chapterHandled.Contains(e.EpisodeId)))
         {
             try
             {
-                (chromaprintCandidates, fingerprintFailures) = await new ChromaprintAnalyzer(_loggerFactory.CreateLogger<ChromaprintAnalyzer>(), _ffmpegService, _cacheService, _database, _config)
+                var chromaprintResult = await new ChromaprintAnalyzer(_loggerFactory.CreateLogger<ChromaprintAnalyzer>(), _ffmpegService, _cacheService, _database, _config)
                     .FindCandidatesAsync(items, Mode, cancellationToken).ConfigureAwait(false);
+                chromaprintCandidates = chromaprintResult.Candidates;
+                fingerprintFailures = chromaprintResult.FingerprintFailures;
+                comparisonIncomplete = chromaprintResult.ComparisonIncomplete;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -124,11 +128,11 @@ internal sealed partial class CreditsPass(
                 // write what they find below, and an episode they find nothing for stays
                 // retriable.
                 LogChromaprintComparisonFailed(ex);
-                fingerprintFailures = [.. items.Where(e => e.NeedsAnalysis(Mode)).Select(e => e.EpisodeId)];
+                fingerprintFailures = [.. pendingItems.Select(e => e.EpisodeId)];
             }
         }
 
-        foreach (var episode in items)
+        foreach (var episode in items.Where(e => e.IsAnalysisTarget))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -192,6 +196,7 @@ internal sealed partial class CreditsPass(
                     CreditsCandidateCombiner.Combine(candidates, windowEnd, minimumDuration),
                     timeAdjustmentHelper,
                     fingerprintFailed,
+                    comparisonIncomplete.Contains(episode.EpisodeId),
                     cancellationToken).ConfigureAwait(false);
                 episode.SetAnalyzed(Mode, state);
             }
@@ -208,6 +213,7 @@ internal sealed partial class CreditsPass(
         IReadOnlyList<AttributedSegment> candidates,
         TimeAdjustmentHelper timeAdjustmentHelper,
         bool fingerprintFailed,
+        bool comparisonIncomplete,
         CancellationToken cancellationToken)
     {
         var adjusted = new List<AttributedSegment>();
@@ -229,6 +235,14 @@ internal sealed partial class CreditsPass(
             if (fingerprintFailed)
             {
                 return EpisodeState.AnalysisFailed;
+            }
+
+            if (comparisonIncomplete)
+            {
+                // Adjustment can invalidate a raw chapter candidate. Keep the old credits
+                // and leave this target open while a later shortcut batch supplies context.
+                episode.SetComparisonPending(Mode, true);
+                return EpisodeState.NotAnalyzed;
             }
 
             LogNoCreditsFound(episode.Name);

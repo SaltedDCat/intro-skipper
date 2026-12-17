@@ -178,7 +178,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         [
             "-vn", "-sn", "-dn",
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
-            "-i", episode.Path,
+            "-i", episode.AnalysisPath,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
             "-af", $"silencedetect=noise={noise}dB:duration=0.1",
             "-f", "null", "-",
@@ -209,7 +209,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         string[] args =
         [
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
-            "-i", episode.Path,
+            "-i", episode.AnalysisPath,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
             "-an", "-dn", "-sn",
             "-vf", $"blackframe=amount={amount}:threshold={threshold}",
@@ -264,7 +264,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 var codec = await GetVideoCodecAsync(episode, cancellationToken).ConfigureAwait(false);
                 return
                 [
-                    .. KeyframeInput(codec, start, episode.Path),
+                    .. KeyframeInput(codec, start, episode.AnalysisPath),
                     .. OutputArgs(KeyframeFilters(codec, $"blackframe=amount=0:threshold={threshold}")),
                     .. withVisuals ? OutputArgs(KeyframeFilters(codec, KeyframeVisualFilters)) : [],
                 ];
@@ -318,7 +318,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 var codec = await GetVideoCodecAsync(episode, cancellationToken).ConfigureAwait(false);
                 return
                 [
-                    .. KeyframeInput(codec, range.Start, episode.Path),
+                    .. KeyframeInput(codec, range.Start, episode.AnalysisPath),
                     "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
                     .. OutputArgs(KeyframeFilters(codec, KeyframeVisualFilters)),
                 ];
@@ -355,7 +355,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         [
             "-ss", FormatSeconds(window.Start),
             "-t", FormatSeconds(window.Duration),
-            "-i", episode.Path,
+            "-i", episode.AnalysisPath,
             "-an", "-dn", "-sn",
             "-fps_mode", "passthrough",
             "-vf", $"scale={width.ToString(CultureInfo.InvariantCulture)}:-2,format=yuv420p,extractplanes=y,showinfo",
@@ -427,7 +427,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         [
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
             "-skip_frame", "noref",
-            "-i", episode.Path,
+            "-i", episode.AnalysisPath,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
             "-an", "-dn", "-sn",
             "-vf", $"blackdetect=d={minimumDuration}:pix_th={pixelThreshold}:pic_th={pictureRatioThreshold}",
@@ -488,7 +488,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 var codec = await GetVideoCodecAsync(episode, cancellationToken).ConfigureAwait(false);
                 return
                 [
-                    .. KeyframeInput(codec, range.Start, episode.Path),
+                    .. KeyframeInput(codec, range.Start, episode.AnalysisPath),
                     "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
                     "-an", "-dn", "-sn",
                     "-vf", KeyframeFilters(codec, "showinfo"),
@@ -626,6 +626,44 @@ internal sealed partial class FFmpegService : IFFmpegService
         return null;
     }
 
+    /// <inheritdoc/>
+    public async Task<double?> ProbeDurationAsync(string filePath, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        try
+        {
+            string[] args =
+            [
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                filePath,
+            ];
+
+            var output = Encoding.UTF8.GetString(await _processRunner.RunAsync(
+                GetFFprobePath(),
+                args,
+                stderr: false,
+                timeout: 15 * 1000,
+                cancellationToken: cancellationToken).ConfigureAwait(false)).Trim();
+
+            if (double.TryParse(output, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+                && seconds > 0)
+            {
+                return seconds;
+            }
+
+            LogMediaDurationProbeInvalid(_logger, filePath, output);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or TimeoutException)
+        {
+            LogMediaDurationProbeFailed(_logger, ex, filePath);
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Runs ffmpeg and returns standard output (or error).
     /// </summary>
@@ -648,7 +686,7 @@ internal sealed partial class FFmpegService : IFFmpegService
     // Called only on a scan cache miss. Cache one probe per queued episode; new queue objects
     // re-probe replacement files.
     private Task<string?> GetVideoCodecAsync(QueuedEpisode episode, CancellationToken cancellationToken)
-        => _videoCodecs.GetValue(episode, e => ProbeVideoCodecAsync(e.Path)).WaitAsync(cancellationToken);
+        => _videoCodecs.GetValue(episode, e => ProbeVideoCodecAsync(e.AnalysisPath)).WaitAsync(cancellationToken);
 
     // The codec name of ffmpeg's default video stream rather than v:0, such as "hevc", without
     // decoding. Null when the probe fails or the file has no video stream.
@@ -831,19 +869,21 @@ internal sealed partial class FFmpegService : IFFmpegService
 
         var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
         var (start, end) = episode.GetFingerprintRange(cacheMode);
-        var configuration = Plugin.Instance?.Configuration;
-        var preferredLanguage = ConfigHasher.NormalizeAudioLanguage(configuration?.PreferredAudioLanguage);
+        var configuration = Plugin.Instance?.Configuration ?? new();
+        var preferredLanguage = ConfigHasher.NormalizeAudioLanguage(configuration.PreferredAudioLanguage);
         var streamSelection = await FindAudioStreamSelectionAsync(
-            episode.Path,
+            episode.AnalysisPath,
             preferredLanguage,
-            configuration?.PreferAudioStreamWithMostChannels ?? true,
+            configuration.PreferAudioStreamWithMostChannels,
             cancellationToken).ConfigureAwait(false);
-        var cacheVariant = streamSelection?.CacheVariant;
+        var cacheVariant = streamSelection is null
+            ? ConfigHasher.StreamSelectionCacheVariant(configuration, "selection-unresolved")
+            : ConfigHasher.StreamSelectionCacheVariant(configuration, streamSelection.CacheVariant);
 
         // Rows written before stream selection existed came from FFmpeg's default stream, so
         // they are only reusable when that is still the effective stream.
         string? LegacyConfigHash(AnalysisMode rowMode) => streamSelection?.SelectsDefaultStream == true
-            ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(configuration ?? new(), rowMode)
+            ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(configuration, rowMode)
             : null;
 
         // Resolve the stream before reading the cache so a language preference can reuse a fingerprint
@@ -851,6 +891,9 @@ internal sealed partial class FFmpegService : IFFmpegService
         if (_cacheService.TryRead(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, out uint[] cachedFingerprint, cacheVariant, LegacyConfigHash(cacheMode)))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A successful live stream resolution validates older rows too. Restamp the row
+            // with its selection policy so shortcut batches can reuse it without probing.
+            _cacheService.Write(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, cachedFingerprint, cacheVariant);
             return cachedFingerprint;
         }
 
@@ -869,7 +912,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         var args = new List<string>
         {
             "-ss", start.ToString(CultureInfo.InvariantCulture),
-            "-i", episode.Path,
+            "-i", episode.AnalysisPath,
             "-to", (end - start).ToString(CultureInfo.InvariantCulture),
         };
 
@@ -895,13 +938,13 @@ internal sealed partial class FFmpegService : IFFmpegService
         }
         catch (TimeoutException ex)
         {
-            throw new FingerprintException($"chromaprint fingerprinting of \"{episode.Path}\" timed out", ex);
+            throw new FingerprintException("chromaprint fingerprinting timed out", ex);
         }
 
         if (rawPoints.Length == 0 || rawPoints.Length % 4 != 0)
         {
             LogChromaprintReturnedPoints(_logger, rawPoints.Length, episode.Path);
-            throw new FingerprintException("chromaprint output for \"" + episode.Path + "\" was malformed");
+            throw new FingerprintException("chromaprint output was malformed");
         }
 
         var results = MemoryMarshal.Cast<byte, uint>(rawPoints).ToArray();
@@ -949,6 +992,12 @@ internal sealed partial class FFmpegService : IFFmpegService
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to probe audio duration for {File}")]
     private static partial void LogAudioDurationProbeFailed(ILogger logger, Exception ex, string file);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to probe media duration for {File}")]
+    private static partial void LogMediaDurationProbeFailed(ILogger logger, Exception ex, string file);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "ffprobe returned an invalid duration for {File}: {Output}")]
+    private static partial void LogMediaDurationProbeInvalid(ILogger logger, string file, string output);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to probe preferred audio language {Language} for {File}; using FFmpeg's default audio stream selection")]
     private static partial void LogPreferredAudioLanguageProbeFailed(ILogger logger, Exception ex, string file, string language);

@@ -25,6 +25,8 @@ internal static class ConfigHasher
     /// </summary>
     public const string DefaultAudioStreamCacheVariant = "policy=most-channels";
 
+    private const string StreamSelectionPolicyMarker = ";selection=";
+
     /// <summary>
     /// Computes a hash for a stored analysis result.
     /// </summary>
@@ -156,11 +158,56 @@ internal static class ConfigHasher
             // The probe's width, tolerance and rule are constants: bump the token when they change.
             CacheEntryType.LeadIn => $"cache|v1|{type}",
 
+            CacheEntryType.ShortcutDuration => $"cache|v1|{type}",
+
             _ => throw new ArgumentOutOfRangeException(nameof(type), type, null)
         };
 
         var hash = ComputeHash(input);
         return hash;
+    }
+
+    /// <summary>
+    /// Adds the audio-selection policy that produced a fingerprint to its effective stream
+    /// identity. Context readers can then reuse the row without probing when the policy still
+    /// matches, while ordinary reads continue to compare the effective stream itself.
+    /// </summary>
+    /// <param name="config">The configuration used to select audio.</param>
+    /// <param name="audioStreamIdentity">The selected stream identity, or an unresolved marker when stream probing failed.</param>
+    /// <returns>The effective stream identity with its selection policy attached.</returns>
+    public static string StreamSelectionCacheVariant(PluginConfiguration config, string audioStreamIdentity)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentException.ThrowIfNullOrWhiteSpace(audioStreamIdentity);
+        return audioStreamIdentity + StreamSelectionPolicyMarker + StreamSelectionPolicyHash(config);
+    }
+
+    /// <summary>
+    /// Gets whether a stream-scoped fingerprint row was produced under the current selection
+    /// policy and contains a resolved effective stream identity.
+    /// </summary>
+    /// <param name="cacheHash">Stored fingerprint cache hash.</param>
+    /// <param name="config">Current plugin configuration.</param>
+    /// <returns><see langword="true"/> when the stored selection policy matches.</returns>
+    public static bool IsStreamScopedDetectionCacheHashForSelectionPolicy(string? cacheHash, PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (!TryGetStreamScopedDetectionCacheVariant(cacheHash, out var variant))
+        {
+            return false;
+        }
+
+        if (!TryGetStreamSelectionMetadata(variant, out var streamIdentity, out var policyHash))
+        {
+            // Before selection metadata was stored, only the no-preference most-channels
+            // policy could prove that FFmpeg's default stream was the effective stream.
+            return NormalizeAudioLanguage(config.PreferredAudioLanguage).Length == 0
+                && config.PreferAudioStreamWithMostChannels
+                && string.Equals(variant, DefaultAudioStreamCacheVariant, StringComparison.Ordinal);
+        }
+
+        return !string.Equals(streamIdentity, "selection-unresolved", StringComparison.Ordinal)
+            && string.Equals(policyHash, StreamSelectionPolicyHash(config), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -181,7 +228,9 @@ internal static class ConfigHasher
         var expectedVariant = string.IsNullOrWhiteSpace(audioStreamIdentity)
             ? DefaultAudioStreamCacheVariant
             : audioStreamIdentity;
-        return string.Equals(storedVariant, expectedVariant, StringComparison.Ordinal);
+        var storedIdentity = TryGetStreamSelectionMetadata(storedVariant, out var parsedIdentity, out _) ? parsedIdentity : storedVariant;
+        var expectedIdentity = TryGetStreamSelectionMetadata(expectedVariant, out parsedIdentity, out _) ? parsedIdentity : expectedVariant;
+        return string.Equals(storedIdentity, expectedIdentity, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -228,6 +277,25 @@ internal static class ConfigHasher
         variant = value[..separator];
         return true;
     }
+
+    private static bool TryGetStreamSelectionMetadata(string variant, out string streamIdentity, out string policyHash)
+    {
+        streamIdentity = string.Empty;
+        policyHash = string.Empty;
+        var marker = variant.LastIndexOf(StreamSelectionPolicyMarker, StringComparison.Ordinal);
+        if (marker <= 0 || marker + StreamSelectionPolicyMarker.Length >= variant.Length)
+        {
+            return false;
+        }
+
+        streamIdentity = variant[..marker];
+        policyHash = variant[(marker + StreamSelectionPolicyMarker.Length)..];
+        return true;
+    }
+
+    private static string StreamSelectionPolicyHash(PluginConfiguration config)
+        => ComputeHash(Invariant(
+            $"audio-selection|v1|language={NormalizeAudioLanguage(config.PreferredAudioLanguage)}|mostChannels={config.PreferAudioStreamWithMostChannels}"));
 
     /// <summary>
     /// Normalizes the configured preferred audio language (trimmed, lower-cased) so stream
