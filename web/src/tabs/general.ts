@@ -170,6 +170,7 @@ export const generalTab: Tab = {
                 suggestions: loadStoragePathSuggestions,
                 confirmAdd: confirmPathExclusion,
             }),
+            form.list("FileNameExclusions"),
             clearExcludedSection,
             form.checkboxGroup("Analyze for:", [
                 "ScanIntroduction",

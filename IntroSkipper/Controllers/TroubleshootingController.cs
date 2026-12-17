@@ -94,8 +94,8 @@ public partial class TroubleshootingController : ControllerBase
     public ActionResult<SupportBundle> GetSupportBundleJson() => BuildSupportBundle();
 
     /// <summary>
-    /// Resets every plugin setting to its default and saves the configuration. The series, movie and
-    /// path exclusion lists are user data rather than tuning and are kept. Jellyfin's per-library
+    /// Resets every plugin setting to its default and saves the configuration. All exclusion
+    /// lists are preserved. Jellyfin's per-library
     /// provider selection and the injected skip button CSS are stored outside the plugin configuration
     /// and are left as they are.
     /// </summary>
@@ -112,6 +112,7 @@ public partial class TroubleshootingController : ControllerBase
             SeriesExclusions = [.. current.SeriesExclusions],
             MovieExclusions = [.. current.MovieExclusions],
             PathExclusions = [.. current.PathExclusions],
+            FileNameExclusions = [.. current.FileNameExclusions],
 
             // Runtime state the plugin detects at startup, not a setting.
             FileTransformationPluginEnabled = current.FileTransformationPluginEnabled,

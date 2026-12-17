@@ -58,6 +58,13 @@ export const configSchema = {
         description:
             "Exact paths or child paths under a listed root. Storage folders are available as suggestions when the server reports them.",
     },
+    FileNameExclusions: {
+        kind: "list",
+        label: "Excluded file names",
+        placeholder: "*NCOP*",
+        description:
+            "Match the entire file name including its extension in any folder, ignoring case. Use * for zero or more characters and ? for one character. Examples include *NCOP* and trailer?.mkv.",
+    },
     ScanIntroduction: { kind: "checkbox", label: "Introduction" },
     ScanCredits: { kind: "checkbox", label: "Credits" },
     ScanRecap: { kind: "checkbox", label: "Recap" },

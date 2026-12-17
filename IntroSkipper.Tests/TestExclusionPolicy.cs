@@ -11,6 +11,27 @@ namespace IntroSkipper.Tests;
 public sealed class TestExclusionPolicy
 {
     [Theory]
+    [InlineData("/media/Show/Show.NCOP01.mkv", " *ncop* ", true)]
+    [InlineData(@"C:\Media\Show\Trailer1.MKV", "trailer?.mkv", true)]
+    [InlineData("/media/trailer12.mkv", "trailer?.mkv", false)]
+    [InlineData("/media/trailer.mkv", "trailer?.mkv", false)]
+    [InlineData("/media/NCOP/episode.mkv", "*NCOP*", false)]
+    [InlineData("/media/[Group] Show.mkv", "[Group] Show.mkv", true)]
+    [InlineData("/media/Show.mkv", "Show", false)]
+    [InlineData("/media/Show.mkv", "Show*.mkv", true)]
+    [InlineData(null, "*", false)]
+    public void FileNameExclusions_MatchOnlyTheFullFileName(string? path, string pattern, bool expected)
+    {
+        var policy = ExclusionPolicy.FromConfiguration(new PluginConfiguration
+        {
+            FileNameExclusions = { null, " ", "other.mp4", pattern }
+        });
+
+        Assert.Equal(expected, policy.EvaluateSeries("Show", path).IsExcluded);
+        Assert.Equal(expected, policy.EvaluateMovie("Show", path).IsExcluded);
+    }
+
+    [Theory]
     [InlineData("/mnt/rd/Series/Season 01/S01E01.mkv", "/mnt/rd", true)]
     [InlineData("/mnt/rd", "/mnt/rd/", true)]
     [InlineData("/mnt/rd-backup/Series/S01E01.mkv", "/mnt/rd", false)]

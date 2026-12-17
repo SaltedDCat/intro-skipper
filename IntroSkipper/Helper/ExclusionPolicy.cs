@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 rlauuzo
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System.IO.Enumeration;
 using IntroSkipper.Configuration;
 using IntroSkipper.Data;
 
@@ -11,15 +12,18 @@ internal sealed class ExclusionPolicy
     private readonly HashSet<string> _seriesNames;
     private readonly HashSet<string> _movieNames;
     private readonly IReadOnlyList<string> _pathRoots;
+    private readonly HashSet<string> _fileNamePatterns;
 
     private ExclusionPolicy(
         HashSet<string> seriesNames,
         HashSet<string> movieNames,
-        IReadOnlyList<string> pathRoots)
+        IReadOnlyList<string> pathRoots,
+        HashSet<string> fileNamePatterns)
     {
         _seriesNames = seriesNames;
         _movieNames = movieNames;
         _pathRoots = pathRoots;
+        _fileNamePatterns = fileNamePatterns;
         BroadPathRootCount = pathRoots.Count(IsBroadPathRoot);
     }
 
@@ -32,7 +36,8 @@ internal sealed class ExclusionPolicy
         return new ExclusionPolicy(
             CreateNameSet(config.SeriesExclusions),
             CreateNameSet(config.MovieExclusions),
-            CreatePathRoots(config.PathExclusions));
+            CreatePathRoots(config.PathExclusions),
+            CreateNameSet(config.FileNameExclusions));
     }
 
     public ExclusionDecision EvaluateSeries(string? seriesName, string? path)
@@ -68,23 +73,32 @@ internal sealed class ExclusionPolicy
             : ExclusionDecision.Included;
     }
 
-    private bool IsPathExcluded(string? path)
+    private ExclusionDecision EvaluatePath(string? path)
     {
         var normalizedPath = NormalizePath(path);
-        if (normalizedPath.Length == 0 || _pathRoots.Count == 0)
+        if (normalizedPath.Length == 0)
         {
-            return false;
+            return ExclusionDecision.Included;
         }
 
         foreach (var root in _pathRoots)
         {
             if (IsPathMatch(normalizedPath, root))
             {
-                return true;
+                return new ExclusionDecision(true, "PathExclusions");
             }
         }
 
-        return false;
+        var fileName = normalizedPath.AsSpan(normalizedPath.LastIndexOf('/') + 1);
+        foreach (var pattern in _fileNamePatterns)
+        {
+            if (FileSystemName.MatchesSimpleExpression(pattern, fileName, ignoreCase: true))
+            {
+                return new ExclusionDecision(true, "FileNameExclusions");
+            }
+        }
+
+        return ExclusionDecision.Included;
     }
 
     private static HashSet<string> CreateNameSet(IEnumerable<string?> entries)
@@ -116,11 +130,6 @@ internal sealed class ExclusionPolicy
 
         return roots;
     }
-
-    private ExclusionDecision EvaluatePath(string? path)
-        => IsPathExcluded(path)
-            ? new ExclusionDecision(true, "PathExclusions")
-            : ExclusionDecision.Included;
 
     private static bool IsPathMatch(string normalizedPath, string root)
     {

@@ -95,6 +95,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public Collection<string?> PathExclusions { get; init; } = [];
 
     /// <summary>
+    /// Gets the patterns matched against file names including extensions, without directories.
+    /// </summary>
+    public Collection<string?> FileNameExclusions { get; init; } = [];
+
+    /// <summary>
     /// Gets or sets a value indicating whether to automatically scan newly added items.
     /// </summary>
     public bool AutoDetectIntros { get; set; } = true;

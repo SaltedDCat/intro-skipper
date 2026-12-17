@@ -22,6 +22,7 @@ public class TestPluginConfiguration
         {
             SeriesExclusions = { "Show, With Comma", "The Office" },
             MovieExclusions = { "Movie, Part 1" },
+            FileNameExclusions = { "*NCOP*", "Movie, Part ?.mkv" },
             PathExclusions = { @"C:\Media, Remote" }
         };
 
@@ -38,6 +39,7 @@ public class TestPluginConfiguration
 
         Assert.Equal(config.SeriesExclusions, roundTripped.SeriesExclusions);
         Assert.Equal(config.MovieExclusions, roundTripped.MovieExclusions);
+        Assert.Equal(config.FileNameExclusions, roundTripped.FileNameExclusions);
         Assert.Equal(config.PathExclusions, roundTripped.PathExclusions);
     }
 
