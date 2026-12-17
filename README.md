@@ -18,18 +18,17 @@
 </p>
 </div>
 
-## Manifest URL (All Jellyfin Versions)
-> [!NOTE]
-> If the plugin does not appear after adding the repository:
-> * Check that you are using the latest Jellyfin version
-> * Reload the plugin page without cache (`CTRL + F5` for Windows/Linux or `SHIFT + CMD + R` for macOS)
+## Install the Jellyfin 12.1 build with STRM support
+
+In **Dashboard → Plugins → Repositories**, add a repository named **Intro Skipper (STRM)** with this URL:
 
 ```
-https://intro-skipper.org/manifest.json
+https://github.com/SaltedDCat/intro-skipper/releases/latest/download/manifest.json
 ```
-**Important: This URL returns a manifest based on the Jellyfin version used to access it.
-<br />
-It will NOT return a manifest when viewed in a browser, as no Jellyfin version is provided.**
+
+Open the plugin catalog, install **Intro Skipper** from this repository and restart Jellyfin. Enable **Process Shortcut Videos (.strm files)** in the plugin settings to scan shortcuts. The hourly task processes one shortcut per run by default.
+
+This fork shares the upstream plugin ID. To keep updates on this build, use only this repository for Intro Skipper. The URL follows the latest stable release.
 
 ### As of Jellyfin 10.10, Intro Skipper does **NOT** modify the UI.
 
@@ -51,7 +50,7 @@ Some web UI features (for example, adjusting the skip-button timeout) require th
 
 ## System requirements
 
-* Jellyfin 12.0.0 (or newer)
+* Jellyfin 12.1.0 (or newer)
 * Jellyfin's [fork](https://github.com/jellyfin/jellyfin-ffmpeg) of `ffmpeg` must be installed, version `7.1.3-1` or newer
   * `jellyfin/jellyfin` 12.z container: preinstalled
   * `linuxserver/jellyfin` 12.z container: preinstalled

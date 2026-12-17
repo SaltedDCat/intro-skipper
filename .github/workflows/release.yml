@@ -7,18 +7,22 @@ on:
       - '[0-9]*.[0-9]*'
       - '[0-9]*.[0-9]*/v[0-9]*'
   workflow_dispatch:
+    inputs:
+      manifest_tag:
+        description: "Regenerate just the manifest for this existing release tag"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.manifest_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   release:
-    # A manual re-run must also select an existing tag.
-    if: github.ref_type == 'tag' && !github.event.deleted
+    if: github.ref_type == 'tag' && !github.event.deleted && !inputs.manifest_tag
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -41,14 +45,38 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      - name: Generate Jellyfin repository manifest
+        run: bash .github/scripts/generate-manifest.sh "$GITHUB_REF_NAME"
+
       - name: Publish assets for the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=("dist/$PACKAGE_NAME.zip" "dist/$PACKAGE_NAME.zip.sha256" "dist/$PACKAGE_NAME.spdx.json")
+          assets=("dist/$PACKAGE_NAME.zip" "dist/$PACKAGE_NAME.zip.sha256" "dist/$PACKAGE_NAME.spdx.json" dist/manifest.json)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
               --title "v$PLUGIN_VERSION" --generate-notes
           fi
+
+  refresh-manifest:
+    if: github.event_name == 'workflow_dispatch' && inputs.manifest_tag != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Add or refresh the manifest without replacing the plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.manifest_tag }}
+        run: |
+          version=$(bash .github/scripts/release-version.sh "$TAG")
+          name="intro-skipper-v$version"
+          gh release download "$TAG" --dir dist --pattern "$name.zip" \
+            --pattern "$name.zip.sha256" --pattern "$name.spdx.json"
+          published=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)
+          bash .github/scripts/generate-manifest.sh "$TAG" "$published"
+          gh release upload "$TAG" dist/manifest.json --clobber
